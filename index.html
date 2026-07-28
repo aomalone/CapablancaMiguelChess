@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capablanca</title>
+<!-- MUST be first: installs COOP/COEP so SharedArrayBuffer exists. -->
+<script src="coi-serviceworker.js"></script>
+<style>
+  :root {
+    --bg:#faf9f7; --fg:#1c1b19; --muted:#6b6a67; --line:#e2e0dc;
+    --light:#EBECD0; --dark:#7C9A64; --sel:#F2E06A; --dot:rgba(20,20,20,.34);
+    --accent:#3f6d3f;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  .wrap { max-width:1080px; margin:0 auto; padding:18px 16px 40px;
+          display:grid; grid-template-columns:minmax(0,1fr) 260px; gap:22px; }
+  @media (max-width:820px){ .wrap{ grid-template-columns:minmax(0,1fr); } }
+  h1 { font-size:17px; font-weight:600; margin:0 0 14px; letter-spacing:.02em; }
+  h1 span { color:var(--muted); font-weight:400; }
+
+  /* eval bar — white's advantage to the right */
+  .evalwrap { display:flex; align-items:center; gap:10px; margin-bottom:8px; }
+  .evalbar { flex:1; height:12px; background:#2a2a28; border-radius:6px;
+             overflow:hidden; position:relative; }
+  .evalfill { position:absolute; left:0; top:0; bottom:0; width:50%;
+              background:#f4f3ef; transition:width .25s ease; }
+  .evalnum { font-variant-numeric:tabular-nums; font-size:13px; min-width:62px;
+             text-align:right; color:var(--muted); }
+
+  .boardrow { display:flex; gap:6px; }
+  .ranks { display:flex; flex-direction:column; justify-content:space-around;
+           font-size:11px; color:var(--muted); }
+  .files { display:grid; grid-template-columns:repeat(10,minmax(0,1fr));
+           font-size:11px; color:var(--muted); text-align:center; margin-top:3px; }
+  /* 10 wide, 8 tall — the board is NOT square. */
+  #board { display:grid; grid-template-columns:repeat(10,minmax(0,1fr));
+           grid-template-rows:repeat(8,minmax(0,1fr)); aspect-ratio:10/8;
+           width:100%; border:1px solid var(--line); border-radius:4px;
+           overflow:hidden; touch-action:manipulation; }
+  #board.thinking { opacity:.75; pointer-events:none; }
+  .sq { position:relative; cursor:pointer; }
+  .sq svg { width:100%; height:100%; display:block; pointer-events:none; }
+  .dot { position:absolute; left:33%; top:33%; width:34%; height:34%;
+         background:var(--dot); border-radius:50%; pointer-events:none; }
+  .ring { position:absolute; inset:6%; border:5px solid var(--dot);
+          border-radius:50%; pointer-events:none; }
+  .lastmv { position:absolute; inset:0; background:rgba(242,224,106,.32);
+            pointer-events:none; }
+
+  .status { margin-top:10px; min-height:24px; font-size:14px; }
+  .status b { font-weight:600; }
+  .controls { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  button { font:inherit; font-size:13px; padding:6px 12px; border-radius:6px;
+           border:1px solid var(--line); background:#fff; color:var(--fg);
+           cursor:pointer; }
+  button:hover:not(:disabled) { border-color:var(--muted); }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+
+  .panel { border:1px solid var(--line); border-radius:8px; background:#fff;
+           padding:14px; font-size:13px; }
+  .panel + .panel { margin-top:14px; }
+  .panel h2 { font-size:12px; text-transform:uppercase; letter-spacing:.07em;
+              color:var(--muted); margin:0 0 10px; font-weight:600; }
+  .kv { display:flex; justify-content:space-between; padding:3px 0; }
+  .kv span:last-child { font-variant-numeric:tabular-nums; font-weight:500; }
+  .sub { color:var(--muted); font-size:12px; margin-top:8px; line-height:1.45; }
+  select, input[type=number] { font:inherit; font-size:13px; padding:4px 6px;
+    border:1px solid var(--line); border-radius:5px; background:#fff; width:100%; }
+  label.f { display:block; margin-top:9px; }
+  label.f > span { display:block; color:var(--muted); font-size:12px; margin-bottom:3px; }
+
+  /* promotion overlay — SIX choices, not four */
+  .overlay { position:fixed; inset:0; background:rgba(20,20,18,.55);
+             display:flex; align-items:center; justify-content:center; z-index:20; }
+  .promo { background:#fff; border-radius:10px; padding:16px; text-align:center; }
+  .promo h3 { margin:0 0 12px; font-size:14px; font-weight:600; }
+  .promo .opts { display:grid; grid-template-columns:repeat(6,58px); gap:6px; }
+  .promo .opts div { background:var(--light); border-radius:6px; cursor:pointer;
+                     aspect-ratio:1; }
+  .promo .opts div:hover { background:var(--sel); }
+  .banner { padding:8px 10px; border-radius:6px; font-size:13px; margin-bottom:10px; }
+  .banner.err { background:#fdeaea; color:#8c1b1b; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <main>
+    <h1>Capablanca <span>10&times;8 &middot; archbishop &amp; chancellor</span></h1>
+    <div id="boot" class="banner err" style="display:none"></div>
+
+    <div class="evalwrap">
+      <div class="evalbar"><div class="evalfill" id="evalfill"></div></div>
+      <div class="evalnum" id="evalnum">&mdash;</div>
+    </div>
+
+    <div class="boardrow">
+      <div class="ranks" id="ranks"></div>
+      <div style="flex:1">
+        <div id="board"></div>
+        <div class="files" id="files"></div>
+      </div>
+    </div>
+
+    <div class="status" id="status">Loading engine&hellip;</div>
+    <div class="controls">
+      <button id="newgame" class="primary" disabled>New game</button>
+      <button id="resign" disabled>Resign</button>
+      <button id="flip">Flip board</button>
+    </div>
+  </main>
+
+  <aside>
+    <div class="panel">
+      <h2>Difficulty</h2>
+      <label class="f"><span>Mode</span>
+        <select id="mode">
+          <option value="elo">Elo (adaptive, random)</option>
+          <option value="depth">Depth (fixed, deterministic)</option>
+          <option value="nodes">Nodes (fixed, deterministic)</option>
+        </select>
+      </label>
+      <label class="f" id="valwrap"><span id="vallabel">Engine Elo</span>
+        <input type="number" id="val" step="1">
+      </label>
+      <div class="sub" id="modenote"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Calibration</h2>
+      <div class="kv"><span>Engine Elo</span><span id="cEngine">&mdash;</span></div>
+      <div class="kv"><span>Your Elo (derived)</span><span id="cPlayer">&mdash;</span></div>
+      <div class="kv"><span>K-factor</span><span id="cK">&mdash;</span></div>
+      <div class="kv"><span>Games</span><span id="cGames">0</span></div>
+      <div class="kv"><span>W / D / L</span><span id="cWDL">0 / 0 / 0</span></div>
+      <div class="kv"><span>Win rate</span><span id="cRate">&mdash;</span></div>
+      <div class="sub" id="calnote"></div>
+      <div class="controls">
+        <button id="reset">Reset calibration</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Engine</h2>
+      <div class="kv"><span>Depth</span><span id="iDepth">&mdash;</span></div>
+      <div class="kv"><span>Nodes</span><span id="iNodes">&mdash;</span></div>
+      <div class="kv"><span>Time</span><span id="iTime">&mdash;</span></div>
+      <div class="sub" id="engname"></div>
+    </div>
+  </aside>
+</div>
+
+<script src="capablanca-moves.js"></script>
+<script src="fairy-engine.js"></script>
+<script src="pieces.js"></script>
+<script>
+/* ===========================================================================
+   CAPABLANCA — minimal app
+   Board + game loop over the verified move generator; opponent via
+   Fairy-Stockfish. Deliberately shows what MiguelChess hides: engine Elo,
+   K-factor, derived rating, live evaluation. No material odds.
+   =========================================================================== */
+
+/* ---- calibration constants ------------------------------------------------
+   TARGET is the share of points you should score once calibrated. 0.65 is
+   MiguelChess's figure: a healthy majority, still a contest.
+   K decays so early games move the estimate fast and later ones fine-tune,
+   with a floor so it can still follow real improvement.                     */
+const TARGET = 0.65;
+const K_MAX = 110, K_MIN = 22, K_DECAY = 0.85;
+/* Elo gap implied by TARGET: solving 1/(1+10^(d/400)) = TARGET.
+   At 0.65 this is ~107, i.e. once calibrated you are ~107 points above the
+   engine's current setting. */
+const IMPLIED_GAP = -400 * Math.log10(1 / TARGET - 1);
+
+const DEFAULTS = { elo: 1500, depth: 6, nodes: 20000 };
+const MODE_NOTE = {
+  elo:   'Full-strength search, then a randomised mis-pick. Not reproducible — ' +
+         'the same position gives different moves. Adaptive calibration runs in this mode.',
+  depth: 'Plays the best move it can find within N plies. Deterministic and ' +
+         'monotonic, but coarse. Set manually; no calibration.',
+  nodes: 'Deterministic like depth, but continuously tunable — budgets land ' +
+         'between plies. Hardware-independent. Set manually; no calibration.'
+};
+
+const STORE = 'capablanca.v1';
+let S = load();
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORE);
+    if (raw) return Object.assign(blank(), JSON.parse(raw));
+  } catch (e) { /* private mode, corrupt data — start clean */ }
+  return blank();
+}
+function blank() {
+  return { engineElo: DEFAULTS.elo, games: 0, w: 0, d: 0, l: 0,
+           mode: 'elo', depth: DEFAULTS.depth, nodes: DEFAULTS.nodes,
+           playerWhite: true };
+}
+function save() { try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (e) {} }
+
+function kFactor(games) { return K_MIN + (K_MAX - K_MIN) * Math.pow(K_DECAY, games); }
+function derivedPlayerElo() { return Math.round(S.engineElo + IMPLIED_GAP); }
+
+/* ---- game state ---------------------------------------------------------- */
+let board, cstate, turn, halfmove, fullmove;
+let sel = null, lastMove = null, over = false, thinking = false;
+let flipped = false, history = [], repetition = {};
+let engine = null, pendingPromo = null;
+
+const $ = (id) => document.getElementById(id);
+const boardEl = $('board');
+
+/* ---- FEN with a real halfmove clock --------------------------------------
+   boardToFEN() hardcodes 0; the 50-move rule needs the true value, and the
+   engine should see the same position we do. */
+function currentFen() {
+  const p = boardToFEN(board, cstate, turn, fullmove).split(' ');
+  p[4] = String(halfmove); p[5] = String(fullmove);
+  return p.join(' ');
+}
+function positionKey() {
+  const p = boardToFEN(board, cstate, turn, fullmove).split(' ');
+  return p.slice(0, 4).join(' ');   // placement, turn, castling, ep
+}
+
+function newGame() {
+  const s = fenToBoard(START_FEN);
+  board = s.board; cstate = s.state; turn = 'w';
+  halfmove = 0; fullmove = 1;
+  sel = null; lastMove = null; over = false; history = []; repetition = {};
+  repetition[positionKey()] = 1;
+  setEval(null);
+  draw();
+  $('resign').disabled = false;
+  if (!S.playerWhite) engineMove();
+  else setStatus('Your move.');
+}
+
+/* ---- rendering ----------------------------------------------------------- */
+function draw() {
+  const legal = over ? [] : legalMoves(board, cstate, turn);
+  const dests = [];
+  if (sel) for (const m of legal)
+    if (m.from[0] === sel[0] && m.from[1] === sel[1]) dests.push(m.to);
+
+  let html = '';
+  for (let vr = 0; vr < ROWS; vr++) for (let vc = 0; vc < COLS; vc++) {
+    const r = flipped ? ROWS - 1 - vr : vr;
+    const c = flipped ? COLS - 1 - vc : vc;
+    const isSel = sel && sel[0] === r && sel[1] === c;
+    const isDest = dests.some(d => d[0] === r && d[1] === c);
+    const isLast = lastMove && ((lastMove.from[0] === r && lastMove.from[1] === c) ||
+                                (lastMove.to[0] === r && lastMove.to[1] === c));
+    const p = board[r][c];
+    let bg = ((r + c) % 2 === 0) ? 'var(--light)' : 'var(--dark)';
+    if (isSel) bg = 'var(--sel)';
+    html += '<div class="sq" data-r="' + r + '" data-c="' + c + '" style="background:' + bg + '">';
+    if (isLast && !isSel) html += '<div class="lastmv"></div>';
+    if (p) html += PIECE_SVG[p] || '';
+    if (isDest) html += p ? '<div class="ring"></div>' : '<div class="dot"></div>';
+    html += '</div>';
+  }
+  boardEl.innerHTML = html;
+
+  $('ranks').innerHTML = Array.from({ length: ROWS }, (_, i) =>
+    '<div>' + (flipped ? i + 1 : ROWS - i) + '</div>').join('');
+  $('files').innerHTML = Array.from({ length: COLS }, (_, i) =>
+    '<div>' + String.fromCharCode(97 + (flipped ? COLS - 1 - i : i)) + '</div>').join('');
+}
+
+function setStatus(t) { $('status').innerHTML = t; }
+
+function setEval(cp, mate) {
+  if (mate != null) {
+    $('evalnum').textContent = 'M' + Math.abs(mate);
+    $('evalfill').style.width = (mate > 0 ? 100 : 0) + '%';
+    return;
+  }
+  if (cp == null) { $('evalnum').textContent = '\u2014'; $('evalfill').style.width = '50%'; return; }
+  const pawns = cp / 100;
+  $('evalnum').textContent = (pawns >= 0 ? '+' : '') + pawns.toFixed(2);
+  /* squash to a bar: 4 pawns ~ the visual extreme */
+  const pct = 50 + 50 * Math.tanh(pawns / 4);
+  $('evalfill').style.width = pct.toFixed(1) + '%';
+}
+
+/* ---- interaction --------------------------------------------------------- */
+boardEl.addEventListener('click', (e) => {
+  if (over || thinking || pendingPromo) return;
+  const cell = e.target.closest('[data-r]');
+  if (!cell) return;
+  const r = +cell.dataset.r, c = +cell.dataset.c;
+  const mine = S.playerWhite ? 'w' : 'b';
+  if (turn !== mine) return;
+
+  const legal = legalMoves(board, cstate, turn);
+  if (sel) {
+    const mv = legal.find(m => m.from[0] === sel[0] && m.from[1] === sel[1] &&
+                               m.to[0] === r && m.to[1] === c);
+    if (mv) {
+      if (mv.promo) { askPromotion(mv); return; }
+      playMove(mv, null); return;
+    }
+  }
+  const p = board[r][c];
+  sel = (p && colorOf(p) === turn) ? [r, c] : null;
+  draw();
+});
+
+function askPromotion(mv) {
+  pendingPromo = mv;
+  const color = turn;
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  ov.innerHTML = '<div class="promo"><h3>Promote to</h3><div class="opts">' +
+    PROMO_PIECES.map(pc => {
+      const letter = color === 'w' ? pc.toUpperCase() : pc;
+      return '<div data-pc="' + pc + '">' + (PIECE_SVG[letter] || '') + '</div>';
+    }).join('') + '</div></div>';
+  ov.addEventListener('click', (e) => {
+    const opt = e.target.closest('[data-pc]');
+    if (!opt) return;
+    document.body.removeChild(ov);
+    const m = pendingPromo; pendingPromo = null;
+    playMove(m, opt.dataset.pc);
+  });
+  document.body.appendChild(ov);
+}
+
+function playMove(mv, promoPiece) {
+  const captured = board[mv.to[0]][mv.to[1]] !== '' || mv.ep;
+  const isPawn = board[mv.from[0]][mv.from[1]].toLowerCase() === 'p';
+  const res = applyMove(board, cstate, mv, promoPiece);
+  board = res.board; cstate = res.state;
+  halfmove = (captured || isPawn) ? 0 : halfmove + 1;
+  if (turn === 'b') fullmove++;
+  turn = turn === 'w' ? 'b' : 'w';
+  lastMove = { from: mv.from, to: mv.to };
+  sel = null;
+  const key = positionKey();
+  repetition[key] = (repetition[key] || 0) + 1;
+  draw();
+  if (checkEnd()) return;
+  const mine = S.playerWhite ? 'w' : 'b';
+  if (turn !== mine) engineMove(); else setStatus('Your move.');
+}
+
+/* ---- termination ---------------------------------------------------------
+   Mate and stalemate come from the move generator. The rest is game-loop
+   bookkeeping the generator deliberately knows nothing about. */
+function checkEnd() {
+  const legal = legalMoves(board, cstate, turn);
+  const inChk = inCheck(board, turn);
+  if (legal.length === 0) {
+    if (inChk) {
+      const winner = turn === 'w' ? 'b' : 'w';
+      finish(winner === (S.playerWhite ? 'w' : 'b') ? 1 : 0,
+             'Checkmate \u2014 ' + (winner === 'w' ? 'White' : 'Black') + ' wins.');
+    } else finish(0.5, 'Stalemate \u2014 draw.');
+    return true;
+  }
+  if (halfmove >= 100) { finish(0.5, 'Draw by the fifty-move rule.'); return true; }
+  if (repetition[positionKey()] >= 3) { finish(0.5, 'Draw by threefold repetition.'); return true; }
+  if (bareKings()) { finish(0.5, 'Draw \u2014 insufficient material.'); return true; }
+  return false;
+}
+function bareKings() {
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const p = board[r][c];
+    if (p && p.toLowerCase() !== 'k') return false;
+  }
+  return true;
+}
+
+function finish(playerScore, msg) {
+  over = true; thinking = false;
+  boardEl.classList.remove('thinking');
+  $('resign').disabled = true;
+  S.games++;
+  if (playerScore === 1) S.w++; else if (playerScore === 0.5) S.d++; else S.l++;
+
+  let note = '';
+  if (S.mode === 'elo') {
+    /* The whole loop: move the engine toward the setting where you score
+       TARGET. Positive error means you did better than the target, so the
+       engine gets harder. */
+    const k = kFactor(S.games - 1);
+    const before = S.engineElo;
+    S.engineElo = Math.max(500, Math.min(2850,
+      Math.round(S.engineElo + k * (playerScore - TARGET))));
+    note = ' Engine ' + before + ' \u2192 ' + S.engineElo +
+           ' (K ' + k.toFixed(1) + ').';
+    if (engine) engine.setElo(S.engineElo);
+  } else {
+    note = ' No calibration in ' + S.mode + ' mode.';
+  }
+  save(); refreshPanel();
+  setStatus('<b>' + msg + '</b>' + note);
+}
+
+/* ---- engine -------------------------------------------------------------- */
+function engineMove() {
+  if (over || !engine || !engine.ready) return;
+  thinking = true;
+  boardEl.classList.add('thinking');
+  setStatus('Engine thinking\u2026');
+  const side = turn;
+  engine.go(currentFen(), side).then((res) => {
+    thinking = false;
+    boardEl.classList.remove('thinking');
+    if (over) return;
+    if (!res.bestmove || res.bestmove === '(none)') { finish(1, 'Engine has no move.'); return; }
+    const { mv, promo } = uciToMove(board, cstate, turn, res.bestmove);
+    if (!mv) {
+      /* If this ever fires, our legal-move list and the engine's disagree —
+         the one bug class perft testing exists to prevent. Say so loudly. */
+      over = true;
+      setStatus('<b>Desync:</b> engine played ' + res.bestmove +
+                ', which we do not consider legal. Position: ' + currentFen());
+      return;
+    }
+    playMove(mv, promo);
+  });
+}
+
+function onInfo(info) {
+  if (info.depth) $('iDepth').textContent = info.depth;
+  if (info.nodes) $('iNodes').textContent = info.nodes.toLocaleString();
+  if (info.time != null) $('iTime').textContent = info.time + ' ms';
+  if (info.mateWhite != null) setEval(null, info.mateWhite);
+  else if (info.cpWhite != null) setEval(info.cpWhite);
+}
+
+/* ---- panel --------------------------------------------------------------- */
+function refreshPanel() {
+  $('cEngine').textContent = S.mode === 'elo' ? S.engineElo : '\u2014';
+  $('cPlayer').textContent = (S.mode === 'elo' && S.games > 0) ? derivedPlayerElo() : '\u2014';
+  $('cK').textContent = S.mode === 'elo' ? kFactor(S.games).toFixed(1) : '\u2014';
+  $('cGames').textContent = S.games;
+  $('cWDL').textContent = S.w + ' / ' + S.d + ' / ' + S.l;
+  const pts = S.w + 0.5 * S.d;
+  $('cRate').textContent = S.games ? (100 * pts / S.games).toFixed(0) + '%' : '\u2014';
+  $('calnote').textContent = S.mode === 'elo'
+    ? 'Target ' + (TARGET * 100) + '%. Once calibrated you sit about ' +
+      Math.round(IMPLIED_GAP) + ' points above the engine setting. K decays ' +
+      K_MAX + ' \u2192 ' + K_MIN + ' as games accumulate.'
+    : 'Calibration only runs in Elo mode.';
+  $('modenote').textContent = MODE_NOTE[S.mode];
+  $('vallabel').textContent =
+    S.mode === 'elo' ? 'Engine Elo' : S.mode === 'depth' ? 'Search depth' : 'Node budget';
+  $('val').value = S.mode === 'elo' ? S.engineElo : S[S.mode];
+  $('val').step = S.mode === 'nodes' ? 1000 : 1;
+  $('mode').value = S.mode;
+}
+
+/* ---- wiring -------------------------------------------------------------- */
+$('mode').addEventListener('change', (e) => {
+  S.mode = e.target.value; save(); applySetting(); refreshPanel();
+});
+$('val').addEventListener('change', (e) => {
+  const v = +e.target.value;
+  if (!isFinite(v)) return;
+  if (S.mode === 'elo') S.engineElo = v; else S[S.mode] = v;
+  save(); applySetting(); refreshPanel();
+});
+function applySetting() {
+  if (!engine) return;
+  if (S.mode === 'elo') engine.setElo(S.engineElo);
+  else if (S.mode === 'depth') engine.setDepth(S.depth);
+  else engine.setNodes(S.nodes);
+}
+$('newgame').addEventListener('click', newGame);
+$('flip').addEventListener('click', () => { flipped = !flipped; draw(); });
+$('resign').addEventListener('click', () => {
+  if (over) return;
+  finish(0, 'You resigned.');
+});
+$('reset').addEventListener('click', () => {
+  if (!confirm('Reset calibration and game history?')) return;
+  S = blank(); save(); applySetting(); refreshPanel();
+});
+
+/* ---- boot ---------------------------------------------------------------- */
+refreshPanel();
+draw();
+engine = makeEngine({
+  onInfo,
+  onStatus: (t, err) => {
+    $('engname').textContent = engine ? (engine.name + ' \u2014 ' + t) : t;
+    if (err) { $('boot').style.display = 'block'; $('boot').textContent = t; }
+  }
+});
+engine.whenReady().then(() => {
+  applySetting();
+  $('newgame').disabled = false;
+  $('engname').textContent = engine.name + ' \u2014 ready';
+  setStatus('Ready. Press <b>New game</b>.');
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capablanca engine check</title>
+<script src="coi-serviceworker.js"></script>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px;
+         margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1a1a1a; }
+  h1 { font-size: 20px; font-weight: 500; }
+  .row { display: flex; gap: 10px; padding: 7px 0; border-bottom: 1px solid #eee;
+         align-items: baseline; font-size: 15px; }
+  .mark { width: 1.4em; flex: none; font-weight: 700; }
+  .pass { color: #1a7f4f; } .fail { color: #b02020; } .wait { color: #888; }
+  .detail { color: #666; font-size: 13px; margin-left: auto; text-align: right; }
+  table { border-collapse: collapse; margin-top: 1rem; font-size: 14px; width: 100%; }
+  th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid #eee; }
+  th:first-child, td:first-child { text-align: left; }
+  #verdict { margin-top: 1.5rem; padding: 12px 14px; border-radius: 6px; font-size: 15px; }
+  .ok  { background: #e8f5ee; color: #14603c; }
+  .bad { background: #fdeaea; color: #8c1b1b; }
+  code { background: #f4f4f4; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<h1>Capablanca engine check</h1>
+<p style="color:#555; font-size:14px">
+Answers the handoff §2a go/no-go in the one place it actually matters: a real browser.
+Each stage must pass before the next runs.
+</p>
+
+<div id="checks"></div>
+<div id="verdict"></div>
+<h2 style="font-size:16px; font-weight:500; margin-top:1.75rem">Depth ladder timings</h2>
+<p style="color:#555; font-size:13px; margin-top:-6px">
+Measured on <em>this</em> device — the numbers that should set the top rung.
+</p>
+<table id="timings"><thead><tr><th>Depth</th><th>Time</th><th>Nodes</th><th>Best move</th></tr></thead><tbody></tbody></table>
+
+<script src="fairy-engine.js"></script>
+<script>
+const START = 'rnabqkbcnr/pppppppppp/10/10/10/10/PPPPPPPPPP/RNABQKBCNR w KQkq - 0 1';
+const checksEl = document.getElementById('checks');
+
+function addRow(label) {
+  const d = document.createElement('div');
+  d.className = 'row';
+  d.innerHTML = '<span class="mark wait">&middot;</span><span>' + label +
+                '</span><span class="detail"></span>';
+  checksEl.appendChild(d);
+  return {
+    pass(msg) { d.querySelector('.mark').className = 'mark pass';
+                d.querySelector('.mark').textContent = '\u2713';
+                d.querySelector('.detail').textContent = msg || ''; return true; },
+    fail(msg) { d.querySelector('.mark').className = 'mark fail';
+                d.querySelector('.mark').textContent = '\u2715';
+                d.querySelector('.detail').textContent = msg || ''; return false; }
+  };
+}
+
+function verdict(ok, msg) {
+  const v = document.getElementById('verdict');
+  v.className = ok ? 'ok' : 'bad';
+  v.textContent = msg;
+}
+
+(async function run() {
+  const r1 = addRow('Secure context (http(s), not file://)');
+  if (!window.isSecureContext) {
+    r1.fail(location.protocol);
+    return verdict(false, 'Serve this over http(s). Opening it from the filesystem can never work — the engine needs a real origin.');
+  }
+  r1.pass(location.protocol + '//' + location.host);
+
+  const r2 = addRow('Cross-origin isolated (COOP + COEP)');
+  if (!window.crossOriginIsolated) {
+    r2.fail('false');
+    return verdict(false, 'Not isolated. If this is a cold first load, reload once — the service worker cannot retrofit headers onto the response that loaded it. If it persists after a reload, check the console for [coi] messages.');
+  }
+  r2.pass('true');
+
+  const r3 = addRow('SharedArrayBuffer available');
+  if (typeof SharedArrayBuffer === 'undefined') { r3.fail('undefined');
+    return verdict(false, 'Isolated but no SharedArrayBuffer — unexpected. Check browser version.'); }
+  r3.pass('yes');
+
+  const r4 = addRow('Engine worker boots');
+  let engine;
+  try {
+    engine = makeEngine({ onStatus: (t, err) => { if (err) r4.fail(t); } });
+  } catch (e) { r4.fail(e.message); return verdict(false, 'Worker construction threw.'); }
+
+  const booted = await Promise.race([
+    engine.whenReady().then(() => true),
+    new Promise(res => setTimeout(() => res(false), 25000))
+  ]);
+  if (!booted || !engine.ready) {
+    r4.fail(engine.statusText || 'timed out');
+    return verdict(false, 'The engine did not reach readyok. See the console; the wrapper reports boot failures as BOOT_ERROR.');
+  }
+  r4.pass(engine.name);
+
+  const r5 = addRow('Build advertises the capablanca variant');
+  if (engine.variantSupported !== true) {
+    r5.fail('not listed');
+    return verdict(false, 'This build has no capablanca. You need a large-board build — the UCI banner should say LB.');
+  }
+  r5.pass('LB build');
+
+  const r6 = addRow('Depth-limited search returns a move');
+  const first = await engine.go(START, 'w', 8);
+  if (!first.bestmove || !/^[a-j][1-8][a-j][1-8]/.test(first.bestmove)) {
+    r6.fail(String(first.bestmove));
+    return verdict(false, 'No usable bestmove at depth 8.');
+  }
+  r6.pass(first.bestmove + '  (eval ' + (first.info && first.info.cpWhite) + 'cp)');
+
+  const r7 = addRow('Same position, same move (determinism)');
+  const runs = [first.bestmove];
+  for (let i = 0; i < 3; i++) runs.push((await engine.go(START, 'w', 8)).bestmove);
+  const same = runs.every(m => m === runs[0]);
+  same ? r7.pass(runs[0] + ' \u00d74')
+       : r7.fail(runs.join(' '));
+  if (!same) {
+    return verdict(false, 'Depth-limited search returned different moves for the same position. Something is reintroducing randomness — check that no UCI_LimitStrength is being set and that Threads is 1.');
+  }
+
+  verdict(true, 'GO. Fairy-Stockfish runs in this browser, plays capablanca, and is deterministic at fixed depth. The offline/browser architecture ports.');
+
+  const tbody = document.querySelector('#timings tbody');
+  for (const d of [1, 4, 6, 8, 10, 12, 14, 16, 18]) {
+    /* Cold table for every rung. Without this the loop measures cache hits from
+       the previous, deeper search rather than an actual search — depth 1 comes
+       back in 3ms playing a move only depth 8 could find. */
+    engine.newGame();
+    const t0 = performance.now();
+    const res = await engine.go(START, 'w', d);
+    const ms = Math.round(performance.now() - t0);
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td>' + d + '</td><td>' + (ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s') +
+                   '</td><td>' + ((res.info && res.info.nodes) || '').toLocaleString() +
+                   '</td><td>' + res.bestmove + '</td>';
+    tbody.appendChild(tr);
+    if (ms > 15000) break;
+  }
+})();
+</script>
+</body>
+</html>
